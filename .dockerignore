@@ -1,0 +1,39 @@
+# Ignore version-control metadata
+.git
+.gitignore
+
+# Python cache & build artefacts
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test & coverage output
+.pytest_cache/
+.coverage
+htmlcov/
+*.xml
+
+# IDE / editor settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# macOS metadata
+.DS_Store
+
+# Docker Compose override files (dev-only)
+docker-compose.override.yml
+
+# README (not needed inside the image)
+README.md

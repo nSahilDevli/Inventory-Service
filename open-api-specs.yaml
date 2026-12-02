@@ -1,0 +1,250 @@
+
+openapi: 3.0.3
+
+info:
+  title: Inventory Management API
+  description: Sample REST API for managing products and inventory stock.
+  version: 1.0.0
+  contact:
+    name: Inventory API Team
+    email: api@example.com
+
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Local development server
+  - url: https://inventory.example.com/api/v1
+    description: Production server
+
+tags:
+  - name: Products
+    description: Operations related to products
+  - name: Inventory
+    description: Operations related to stock management
+
+paths:
+
+  /products:
+    get:
+      tags:
+        - Products
+      summary: Get all products
+      operationId: getAllProducts
+      responses:
+        '200':
+          description: Products retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Product'
+
+    post:
+      tags:
+        - Products
+      summary: Create a new product
+      operationId: createProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProductRequest'
+      responses:
+        '201':
+          description: Product created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /products/{productId}:
+    parameters:
+      - name: productId
+        in: path
+        required: true
+        description: Unique product identifier
+        schema:
+          type: string
+          example: PROD-101
+
+    get:
+      tags:
+        - Products
+      summary: Get product by ID
+      operationId: getProductById
+      responses:
+        '200':
+          description: Product found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    put:
+      tags:
+        - Products
+      summary: Update an existing product
+      operationId: updateProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProductRequest'
+      responses:
+        '200':
+          description: Product updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags:
+        - Products
+      summary: Delete a product
+      operationId: deleteProduct
+      responses:
+        '204':
+          description: Product deleted successfully
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /products/{productId}/stock:
+    parameters:
+      - name: productId
+        in: path
+        required: true
+        schema:
+          type: string
+          example: PROD-101
+
+    patch:
+      tags:
+        - Inventory
+      summary: Update product stock
+      operationId: updateProductStock
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStockRequest'
+      responses:
+        '200':
+          description: Stock updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+components:
+
+  schemas:
+
+    Product:
+      type: object
+      properties:
+        id:
+          type: string
+          example: PROD-101
+        name:
+          type: string
+          example: MacBook Pro M4
+        description:
+          type: string
+          example: Apple MacBook Pro laptop
+        price:
+          type: number
+          format: double
+          example: 1999.99
+        quantity:
+          type: integer
+          example: 25
+        category:
+          type: string
+          example: Electronics
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-11-30T10:00:00Z'
+
+    CreateProductRequest:
+      type: object
+      required:
+        - name
+        - price
+        - quantity
+      properties:
+        name:
+          type: string
+          example: MacBook Pro M4
+        description:
+          type: string
+          example: Apple MacBook Pro laptop
+        price:
+          type: number
+          format: double
+          minimum: 0
+          example: 1999.99
+        quantity:
+          type: integer
+          minimum: 0
+          example: 25
+        category:
+          type: string
+          example: Electronics
+
+    UpdateStockRequest:
+      type: object
+      required:
+        - quantity
+      properties:
+        quantity:
+          type: integer
+          minimum: 0
+          example: 50
+        operation:
+          type: string
+          enum:
+            - SET
+            - ADD
+            - SUBTRACT
+          example: ADD
+
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          example: PRODUCT_NOT_FOUND
+        message:
+          type: string
+          example: Product does not exist
+
+  responses:
+
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
