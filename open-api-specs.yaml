@@ -1,250 +1,1433 @@
-
-openapi: 3.0.3
+openapi: 3.1.0
 
 info:
-  title: Inventory Management API
-  description: Sample REST API for managing products and inventory stock.
+  title: Inventory Service API
   version: 1.0.0
-  contact:
-    name: Inventory API Team
-    email: api@example.com
+  description: >
+    Stock contract for the Inventory service. Order calls this API over REST.
+    Inventory owns stock positions per warehouse, checks availability, reserves
+    stock for an order, releases that hold, and deducts stock when the
+    reservation is committed. Product master data stays in Catalog.
+
+
+    Low stock is derived. available = onHand - reserved. stockStatus is
+    OUT_OF_STOCK when available is 0, LOW_STOCK when available is less than or
+    equal to reorderPoint, and NORMAL otherwise. List positions with
+    stockStatus=LOW_STOCK to track low-stock products.
+
+
+    One order is one reservation. Its lines (up to 100, enough for a 10 or 20
+    item order) name the product, warehouse, and quantity. Reserving,
+    releasing, or committing that reservation updates onHand or reserved on
+    every line in one transaction. Create, adjustment, reorder-point, and
+    availability calls take the same kind of batch. A batch write is atomic:
+    every item succeeds, or the call responds 409 or 422 with one errors
+    entry per failing item and changes nothing.
+
+
+    PUT replaces a warehouse name or a reorder point. It never sets onHand or
+    reserved. DELETE releases a reservation, and deletes a warehouse or a
+    position only when that record is unused. Commit stays POST because it
+    deducts stock; it is not a replacement or a removal.
+
+
+    Successful commands publish facts to the Kafka topic
+    inventory.stock.events. The message key is productId for stock facts
+    (created, adjusted, low) and orderId for reservation facts (reserved,
+    released, deducted). A batch that touches many positions publishes one
+    stock fact per position. A reservation publishes one fact that contains
+    every line. Payload schemas are StockCreatedEvent, StockAdjustedEvent,
+    StockReservedEvent, StockReleasedEvent, StockDeductedEvent, and
+    StockLowEvent. A position that crosses into LOW_STOCK or OUT_OF_STOCK
+    also publishes inventory.stock.low.
 
 servers:
-  - url: http://localhost:8080/api/v1
-    description: Local development server
-  - url: https://inventory.example.com/api/v1
-    description: Production server
+  - url: http://localhost:8001
+    description: Local Inventory service
 
 tags:
-  - name: Products
-    description: Operations related to products
+  - name: Warehouses
+    description: Warehouse locations that own stock
   - name: Inventory
-    description: Operations related to stock management
+    description: Stock positions, availability, and adjustments
+  - name: Reservations
+    description: Hold, release, and deduct stock for an order
+
+x-kafka-events:
+  topic: inventory.stock.events
+  events:
+    - name: inventory.stock.created
+      key: productId
+      payload: StockCreatedEvent
+      emittedBy: createStockPositions
+    - name: inventory.stock.adjusted
+      key: productId
+      payload: StockAdjustedEvent
+      emittedBy: adjustStock
+    - name: inventory.stock.reserved
+      key: orderId
+      payload: StockReservedEvent
+      emittedBy: createReservation
+    - name: inventory.stock.released
+      key: orderId
+      payload: StockReleasedEvent
+      emittedBy: releaseReservation, releaseReservations
+    - name: inventory.stock.deducted
+      key: orderId
+      payload: StockDeductedEvent
+      emittedBy: commitReservation, commitReservations
+    - name: inventory.stock.low
+      key: productId
+      payload: StockLowEvent
+      emittedBy: adjustStock, updateReorderPoints, commitReservation, commitReservations
 
 paths:
-
-  /products:
-    get:
-      tags:
-        - Products
-      summary: Get all products
-      operationId: getAllProducts
+  /api/v1/warehouses:
+    post:
+      tags: [Warehouses]
+      operationId: createWarehouses
+      summary: Create warehouses
+      description: >
+        Creates 1 to 100 warehouses. Atomic: if any warehouseId already
+        exists, nothing is created and the response is 409 with one error
+        per conflicting id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWarehousesRequest'
       responses:
-        '200':
-          description: Products retrieved successfully
+        '201':
+          description: Warehouses created
           content:
             application/json:
               schema:
                 type: array
                 items:
-                  $ref: '#/components/schemas/Product'
-
-    post:
-      tags:
-        - Products
-      summary: Create a new product
-      operationId: createProduct
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateProductRequest'
-      responses:
-        '201':
-          description: Product created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Product'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-
-  /products/{productId}:
-    parameters:
-      - name: productId
-        in: path
-        required: true
-        description: Unique product identifier
-        schema:
-          type: string
-          example: PROD-101
+                  $ref: '#/components/schemas/Warehouse'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     get:
-      tags:
-        - Products
-      summary: Get product by ID
-      operationId: getProductById
+      tags: [Warehouses]
+      operationId: listWarehouses
+      summary: List warehouses
       responses:
         '200':
-          description: Product found
+          description: Warehouses
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Product'
-        '404':
-          $ref: '#/components/responses/NotFound'
+                type: array
+                items:
+                  $ref: '#/components/schemas/Warehouse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     put:
-      tags:
-        - Products
-      summary: Update an existing product
-      operationId: updateProduct
+      tags: [Warehouses]
+      operationId: updateWarehouses
+      summary: Replace warehouse names
+      description: >
+        Replaces the name of 1 to 100 warehouses. Atomic: if any warehouseId
+        does not exist, no name is changed and the response is 404.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateProductRequest'
+              $ref: '#/components/schemas/UpdateWarehousesRequest'
       responses:
         '200':
-          description: Product updated successfully
+          description: Warehouses after the name replacement
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Product'
+                type: array
+                items:
+                  $ref: '#/components/schemas/Warehouse'
         '404':
           $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     delete:
-      tags:
-        - Products
-      summary: Delete a product
-      operationId: deleteProduct
-      responses:
-        '204':
-          description: Product deleted successfully
-        '404':
-          $ref: '#/components/responses/NotFound'
-
-  /products/{productId}/stock:
-    parameters:
-      - name: productId
-        in: path
-        required: true
-        schema:
-          type: string
-          example: PROD-101
-
-    patch:
-      tags:
-        - Inventory
-      summary: Update product stock
-      operationId: updateProductStock
+      tags: [Warehouses]
+      operationId: deleteWarehouses
+      summary: Delete warehouses
+      description: >
+        Deletes 1 to 100 warehouses. Atomic. Responds 409, and deletes
+        nothing, when any warehouse still has a stock position.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UpdateStockRequest'
+              $ref: '#/components/schemas/WarehouseIdsRequest'
       responses:
         '200':
-          description: Stock updated successfully
+          description: Warehouses deleted
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Product'
+                type: array
+                items:
+                  $ref: '#/components/schemas/Warehouse'
         '404':
           $ref: '#/components/responses/NotFound'
-        '400':
-          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/warehouses/{warehouseId}:
+    parameters:
+      - $ref: '#/components/parameters/WarehouseId'
+    put:
+      tags: [Warehouses]
+      operationId: updateWarehouse
+      summary: Replace a warehouse name
+      description: Replaces the name of one warehouse. Does not change stock.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateWarehouseRequest'
+      responses:
+        '200':
+          description: Warehouse after the name replacement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Warehouse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Warehouses]
+      operationId: deleteWarehouse
+      summary: Delete a warehouse
+      description: >
+        Deletes one warehouse. Responds 409 when it still has a stock position.
+      responses:
+        '200':
+          description: Warehouse deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Warehouse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/inventory:
+    post:
+      tags: [Inventory]
+      operationId: createStockPositions
+      summary: Open stock positions
+      description: >
+        Opens 1 to 100 stock positions. reserved starts at 0 on each.
+        Atomic: if any productId and warehouseId pair already exists, or a
+        warehouse does not exist, nothing is created. Publishes one
+        inventory.stock.created event per position.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateStockPositionsRequest'
+      responses:
+        '201':
+          description: Stock positions created
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StockPosition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    get:
+      tags: [Inventory]
+      operationId: listStockPositions
+      summary: List stock positions
+      description: >
+        Returns stock positions. Filter with stockStatus=LOW_STOCK or
+        stockStatus=OUT_OF_STOCK to track low-stock products. This operation
+        does not take a request body.
+      parameters:
+        - $ref: '#/components/parameters/ProductIdQuery'
+        - $ref: '#/components/parameters/WarehouseIdQuery'
+        - $ref: '#/components/parameters/StockStatusQuery'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Page of stock positions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedStockPositions'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    put:
+      tags: [Inventory]
+      operationId: updateReorderPoints
+      summary: Replace reorder points
+      description: >
+        Replaces reorderPoint on 1 to 100 positions. Does not change onHand
+        or reserved. Atomic: if any position does not exist, no threshold is
+        changed and the response is 404. Publishes inventory.stock.low for
+        each position whose stockStatus changes to LOW_STOCK or OUT_OF_STOCK.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateReorderPointsRequest'
+      responses:
+        '200':
+          description: Positions after the reorder-point replacement
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StockPosition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    delete:
+      tags: [Inventory]
+      operationId: deleteStockPositions
+      summary: Delete empty stock positions
+      description: >
+        Deletes 1 to 100 positions. Atomic. A position is deleted only when
+        onHand and reserved are both 0. If any line still has stock or a
+        hold, nothing is deleted and the response is 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PositionRefsRequest'
+      responses:
+        '200':
+          description: Positions deleted
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StockPosition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/inventory/availability:
+    get:
+      tags: [Inventory]
+      operationId: checkAvailability
+      summary: Check stock availability
+      description: >
+        Says whether quantity units of productId can be fulfilled. When
+        warehouseId is set, only that warehouse is considered. When it is
+        omitted, fulfillable is true when the sum of available across
+        warehouses is at least quantity. A false result is still HTTP 200.
+      parameters:
+        - name: productId
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            examples: [PROD-101]
+        - name: quantity
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            examples: [2]
+        - $ref: '#/components/parameters/WarehouseIdQuery'
+      responses:
+        '200':
+          description: Availability for the requested quantity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AvailabilityResult'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    post:
+      tags: [Inventory]
+      operationId: checkBasketAvailability
+      summary: Check availability for an order basket
+      description: >
+        Checks 1 to 100 lines in one call, which is the availability check
+        for an order of 10 or 20 items. warehouseId is optional on each line.
+        When it is omitted, that line is fulfillable when the sum of available
+        across warehouses is at least quantity. The basket fulfillable flag is
+        true only when every line is fulfillable. No stock is reserved or
+        deducted. A short line is still HTTP 200.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AvailabilityCheckRequest'
+      responses:
+        '200':
+          description: Per-line availability for the basket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BasketAvailabilityResult'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/inventory/adjustments:
+    post:
+      tags: [Inventory]
+      operationId: adjustStock
+      summary: Adjust on-hand stock
+      description: >
+        Applies 1 to 100 signed deltas to onHand for receipts, cycle counts,
+        damage, or corrections. Atomic: if any line would leave onHand below
+        reserved, or the position does not exist, no line is applied.
+        Publishes one inventory.stock.adjusted event per position, and
+        inventory.stock.low when that position's stockStatus crosses into
+        LOW_STOCK or OUT_OF_STOCK.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StockAdjustmentsRequest'
+      responses:
+        '200':
+          description: Positions after the adjustments
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StockPosition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/reservations:
+    post:
+      tags: [Reservations]
+      operationId: createReservation
+      summary: Reserve stock for an order
+      description: >
+        Holds stock for every line of one order in one transaction. A line
+        is a product in a warehouse, and an order of 10 or 20 items is 10 or
+        20 lines (maximum 100). Each line must have available greater than or
+        equal to quantity; reserved on that warehouse position is then
+        increased by that quantity. If any line is short, nothing is reserved
+        and the response is 409 with one error per failing line. The same
+        Idempotency-Key and body return the original reservation with 200
+        and do not hold stock again. Publishes one inventory.stock.reserved
+        event containing every line, on the first success only.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReservationRequest'
+      responses:
+        '201':
+          description: Stock reserved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '200':
+          description: Idempotent replay of an existing reservation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    delete:
+      tags: [Reservations]
+      operationId: releaseReservations
+      summary: Release many reservations
+      description: >
+        Releases 1 to 100 reservations in one call. Each reservation must be
+        RESERVED. reserved decreases by every line quantity on each
+        reservation, and each status becomes RELEASED. Atomic: if any id is
+        missing, released, or committed, nothing is released. Publishes one
+        inventory.stock.released event per reservation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationIdsRequest'
+      responses:
+        '200':
+          description: Reservations released
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Reservation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/reservations/{reservationId}:
+    parameters:
+      - $ref: '#/components/parameters/ReservationId'
+    delete:
+      tags: [Reservations]
+      operationId: releaseReservation
+      summary: Release reserved stock
+      description: >
+        Cancels the hold for every line of this reservation. Status must be
+        RESERVED. reserved decreases by each line quantity and status becomes
+        RELEASED. Responds 409 when the reservation is already RELEASED or
+        COMMITTED. Publishes one inventory.stock.released event containing
+        every line.
+      responses:
+        '200':
+          description: Reservation released
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/reservations/{reservationId}/commit:
+    parameters:
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: commitReservation
+      summary: Deduct reserved stock
+      description: >
+        Commits the reservation and deducts every line. Status must be
+        RESERVED. onHand and reserved both decrease by each line quantity,
+        and status becomes COMMITTED. Responds 409 when the reservation is
+        not RESERVED. Publishes one inventory.stock.deducted event containing
+        every line. Also publishes inventory.stock.low for each position
+        whose stockStatus crosses into LOW_STOCK or OUT_OF_STOCK.
+      responses:
+        '200':
+          description: Stock deducted and reservation committed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/reservations/commit:
+    post:
+      tags: [Reservations]
+      operationId: commitReservations
+      summary: Deduct many reservations
+      description: >
+        Commits 1 to 100 reservations in one call. Each must be RESERVED.
+        For every line of every reservation, onHand and reserved decrease by
+        that line quantity, and each status becomes COMMITTED. Atomic: if
+        any id is missing or not RESERVED, nothing is deducted. Publishes
+        one inventory.stock.deducted event per reservation, and
+        inventory.stock.low for each position whose stockStatus crosses into
+        LOW_STOCK or OUT_OF_STOCK.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationIdsRequest'
+      responses:
+        '200':
+          description: Reservations committed and stock deducted
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Reservation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
 components:
-
-  schemas:
-
-    Product:
-      type: object
-      properties:
-        id:
-          type: string
-          example: PROD-101
-        name:
-          type: string
-          example: MacBook Pro M4
-        description:
-          type: string
-          example: Apple MacBook Pro laptop
-        price:
-          type: number
-          format: double
-          example: 1999.99
-        quantity:
-          type: integer
-          example: 25
-        category:
-          type: string
-          example: Electronics
-        createdAt:
-          type: string
-          format: date-time
-          example: '2026-11-30T10:00:00Z'
-
-    CreateProductRequest:
-      type: object
-      required:
-        - name
-        - price
-        - quantity
-      properties:
-        name:
-          type: string
-          example: MacBook Pro M4
-        description:
-          type: string
-          example: Apple MacBook Pro laptop
-        price:
-          type: number
-          format: double
-          minimum: 0
-          example: 1999.99
-        quantity:
-          type: integer
-          minimum: 0
-          example: 25
-        category:
-          type: string
-          example: Electronics
-
-    UpdateStockRequest:
-      type: object
-      required:
-        - quantity
-      properties:
-        quantity:
-          type: integer
-          minimum: 0
-          example: 50
-        operation:
-          type: string
-          enum:
-            - SET
-            - ADD
-            - SUBTRACT
-          example: ADD
-
-    Error:
-      type: object
-      properties:
-        code:
-          type: string
-          example: PRODUCT_NOT_FOUND
-        message:
-          type: string
-          example: Product does not exist
+  parameters:
+    ProductIdQuery:
+      name: productId
+      in: query
+      required: false
+      schema:
+        type: string
+        minLength: 1
+        examples: [PROD-101]
+    WarehouseIdQuery:
+      name: warehouseId
+      in: query
+      required: false
+      schema:
+        type: string
+        minLength: 1
+        examples: [WH-01]
+    StockStatusQuery:
+      name: stockStatus
+      in: query
+      required: false
+      description: Set to LOW_STOCK to list products at or below their reorder point.
+      schema:
+        $ref: '#/components/schemas/StockStatus'
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 10
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >
+        Caller-generated key for this reservation attempt. The same key and
+        request body return the original reservation.
+      schema:
+        type: string
+        minLength: 1
+        examples: [order-8841-reserve]
+    ReservationId:
+      name: reservationId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        examples: [RSV-1001]
+    WarehouseId:
+      name: warehouseId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        examples: [WH-01]
 
   responses:
-
-    BadRequest:
-      description: Invalid request
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-
     NotFound:
-      description: Resource not found
+      description: Warehouse, stock position, or reservation does not exist
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/Error'
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: >
+        The command conflicts with current stock or reservation state.
+        Insufficient stock includes one entry in errors per failing line.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnprocessableEntity:
+      description: Request body or parameters failed schema validation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalServerError:
+      description: Unexpected failure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          examples: [https://inventory.example.com/problems/insufficient-stock]
+        title:
+          type: string
+          examples: [Insufficient stock]
+        status:
+          type: integer
+          examples: [409]
+        detail:
+          type: string
+          examples: [One or more lines cannot be reserved]
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/LineError'
+
+    LineError:
+      type: object
+      required: [detail]
+      properties:
+        productId:
+          type: string
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          examples: [WH-01]
+        reservationId:
+          type: string
+          examples: [RSV-1001]
+        detail:
+          type: string
+          examples: [Available is 1, requested 2]
+
+    Warehouse:
+      type: object
+      required: [warehouseId, name]
+      properties:
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        name:
+          type: string
+          minLength: 1
+          examples: [East warehouse]
+
+    CreateWarehouseRequest:
+      type: object
+      required: [warehouseId, name]
+      properties:
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        name:
+          type: string
+          minLength: 1
+          examples: [East warehouse]
+
+    CreateWarehousesRequest:
+      type: object
+      required: [warehouses]
+      properties:
+        warehouses:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/CreateWarehouseRequest'
+
+    UpdateWarehouseRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          examples: [East warehouse]
+
+    WarehouseNameUpdate:
+      type: object
+      required: [warehouseId, name]
+      properties:
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        name:
+          type: string
+          minLength: 1
+          examples: [East warehouse]
+
+    UpdateWarehousesRequest:
+      type: object
+      required: [warehouses]
+      properties:
+        warehouses:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WarehouseNameUpdate'
+
+    WarehouseIdsRequest:
+      type: object
+      required: [warehouseIds]
+      properties:
+        warehouseIds:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+          examples:
+            - [WH-01, WH-02]
+
+    StockStatus:
+      type: string
+      enum: [NORMAL, LOW_STOCK, OUT_OF_STOCK]
+      description: >
+        OUT_OF_STOCK when available is 0. LOW_STOCK when available is greater
+        than 0 and less than or equal to reorderPoint. Otherwise NORMAL.
+
+    StockPosition:
+      type: object
+      required:
+        - productId
+        - warehouseId
+        - onHand
+        - reserved
+        - available
+        - reorderPoint
+        - stockStatus
+      properties:
+        productId:
+          type: string
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          examples: [WH-01]
+        onHand:
+          type: integer
+          minimum: 0
+          description: Physical units in the warehouse.
+          examples: [10]
+        reserved:
+          type: integer
+          minimum: 0
+          description: Units held for reservations.
+          examples: [2]
+        available:
+          type: integer
+          minimum: 0
+          readOnly: true
+          description: onHand minus reserved.
+          examples: [8]
+        reorderPoint:
+          type: integer
+          minimum: 0
+          examples: [5]
+        stockStatus:
+          allOf:
+            - $ref: '#/components/schemas/StockStatus'
+          readOnly: true
+          examples: [NORMAL]
+
+    CreateStockPositionRequest:
+      type: object
+      required: [productId, warehouseId, onHand, reorderPoint]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        onHand:
+          type: integer
+          minimum: 0
+          examples: [100]
+        reorderPoint:
+          type: integer
+          minimum: 0
+          examples: [10]
+
+    CreateStockPositionsRequest:
+      type: object
+      required: [positions]
+      properties:
+        positions:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/CreateStockPositionRequest'
+
+    ReorderPointUpdate:
+      type: object
+      required: [productId, warehouseId, reorderPoint]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        reorderPoint:
+          type: integer
+          minimum: 0
+          examples: [10]
+
+    UpdateReorderPointsRequest:
+      type: object
+      required: [positions]
+      properties:
+        positions:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/ReorderPointUpdate'
+
+    PositionRef:
+      type: object
+      required: [productId, warehouseId]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+
+    PositionRefsRequest:
+      type: object
+      required: [positions]
+      properties:
+        positions:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/PositionRef'
+
+    Pagination:
+      type: object
+      required: [currentPage, pageSize, totalRecords, totalPages]
+      properties:
+        currentPage:
+          type: integer
+          minimum: 1
+          examples: [1]
+        pageSize:
+          type: integer
+          examples: [10]
+        totalRecords:
+          type: integer
+          minimum: 0
+          examples: [50]
+        totalPages:
+          type: integer
+          minimum: 0
+          examples: [5]
+
+    PaginatedStockPositions:
+      type: object
+      required: [positions, pagination]
+      properties:
+        positions:
+          type: array
+          items:
+            $ref: '#/components/schemas/StockPosition'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+
+    WarehouseAvailability:
+      type: object
+      required: [warehouseId, available]
+      properties:
+        warehouseId:
+          type: string
+          examples: [WH-01]
+        available:
+          type: integer
+          minimum: 0
+          examples: [8]
+
+    AvailabilityResult:
+      type: object
+      required: [productId, quantity, fulfillable, availableQuantity, warehouses]
+      properties:
+        productId:
+          type: string
+          examples: [PROD-101]
+        quantity:
+          type: integer
+          minimum: 1
+          examples: [2]
+        warehouseId:
+          type: string
+          description: Present only when the caller restricted the check to one warehouse.
+          examples: [WH-01]
+        fulfillable:
+          type: boolean
+          examples: [true]
+        availableQuantity:
+          type: integer
+          minimum: 0
+          description: >
+            Available units in the requested warehouse, or the sum across
+            warehouses when warehouseId was omitted.
+          examples: [8]
+        warehouses:
+          type: array
+          items:
+            $ref: '#/components/schemas/WarehouseAvailability'
+
+    AvailabilityCheckLine:
+      type: object
+      required: [productId, quantity]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          minLength: 1
+          description: When omitted, availability is the sum across warehouses.
+          examples: [WH-01]
+        quantity:
+          type: integer
+          minimum: 1
+          examples: [2]
+
+    AvailabilityCheckRequest:
+      type: object
+      required: [lines]
+      properties:
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/AvailabilityCheckLine'
+
+    AvailabilityLineResult:
+      type: object
+      required: [productId, quantity, fulfillable, availableQuantity]
+      properties:
+        productId:
+          type: string
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          description: Echoed only when the request line set a warehouse.
+          examples: [WH-01]
+        quantity:
+          type: integer
+          minimum: 1
+          examples: [2]
+        fulfillable:
+          type: boolean
+          examples: [true]
+        availableQuantity:
+          type: integer
+          minimum: 0
+          examples: [8]
+
+    BasketAvailabilityResult:
+      type: object
+      required: [fulfillable, lines]
+      properties:
+        fulfillable:
+          type: boolean
+          description: True only when every line can be fulfilled.
+          examples: [true]
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailabilityLineResult'
+
+    AdjustmentReason:
+      type: string
+      enum: [RECEIPT, CYCLE_COUNT, DAMAGE, CORRECTION]
+
+    StockAdjustmentRequest:
+      type: object
+      required: [productId, warehouseId, delta, reason]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        delta:
+          type: integer
+          description: Signed change to onHand. Must not be 0.
+          not:
+            const: 0
+          examples: [25, -2]
+        reason:
+          $ref: '#/components/schemas/AdjustmentReason'
+
+    StockAdjustmentsRequest:
+      type: object
+      required: [adjustments]
+      properties:
+        adjustments:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/StockAdjustmentRequest'
+
+    ReservationLine:
+      type: object
+      required: [productId, warehouseId, quantity]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          minLength: 1
+          examples: [WH-01]
+        quantity:
+          type: integer
+          minimum: 1
+          examples: [2]
+
+    CreateReservationRequest:
+      type: object
+      required: [orderId, lines]
+      properties:
+        orderId:
+          type: string
+          minLength: 1
+          examples: [ORD-8841]
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: One entry per item on the order. Ten or twenty items is one reservation.
+          items:
+            $ref: '#/components/schemas/ReservationLine'
+
+    ReservationIdsRequest:
+      type: object
+      required: [reservationIds]
+      properties:
+        reservationIds:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+          examples:
+            - [RSV-1001, RSV-1002]
+
+    ReservationStatus:
+      type: string
+      enum: [RESERVED, RELEASED, COMMITTED]
+
+    Reservation:
+      type: object
+      required: [reservationId, orderId, status, lines]
+      properties:
+        reservationId:
+          type: string
+          examples: [RSV-1001]
+        orderId:
+          type: string
+          examples: [ORD-8841]
+        status:
+          $ref: '#/components/schemas/ReservationStatus'
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReservationLine'
+
+    InventoryEvent:
+      type: object
+      required: [eventId, occurredAt, eventType]
+      properties:
+        eventId:
+          type: string
+          examples: [evt-7f3c]
+        occurredAt:
+          type: string
+          format: date-time
+          examples: ['2026-12-03T05:00:00Z']
+        eventType:
+          type: string
+          examples: [inventory.stock.reserved]
+
+    StockCreatedEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required: [productId, warehouseId, onHand, reserved, available, reorderPoint]
+          properties:
+            productId:
+              type: string
+              examples: [PROD-101]
+            warehouseId:
+              type: string
+              examples: [WH-01]
+            onHand:
+              type: integer
+              minimum: 0
+              examples: [100]
+            reserved:
+              type: integer
+              minimum: 0
+              examples: [0]
+            available:
+              type: integer
+              minimum: 0
+              examples: [100]
+            reorderPoint:
+              type: integer
+              minimum: 0
+              examples: [10]
+
+    StockAdjustedEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required:
+            - productId
+            - warehouseId
+            - delta
+            - reason
+            - onHand
+            - reserved
+            - available
+            - stockStatus
+          properties:
+            productId:
+              type: string
+              examples: [PROD-101]
+            warehouseId:
+              type: string
+              examples: [WH-01]
+            delta:
+              type: integer
+              examples: [25]
+            reason:
+              $ref: '#/components/schemas/AdjustmentReason'
+            onHand:
+              type: integer
+              minimum: 0
+              examples: [125]
+            reserved:
+              type: integer
+              minimum: 0
+              examples: [2]
+            available:
+              type: integer
+              minimum: 0
+              examples: [123]
+            stockStatus:
+              $ref: '#/components/schemas/StockStatus'
+
+    ReservationEventLine:
+      type: object
+      required: [productId, warehouseId, quantity, onHand, reserved, available]
+      properties:
+        productId:
+          type: string
+          examples: [PROD-101]
+        warehouseId:
+          type: string
+          examples: [WH-01]
+        quantity:
+          type: integer
+          minimum: 1
+          examples: [2]
+        onHand:
+          type: integer
+          minimum: 0
+          description: On-hand quantity after this event.
+          examples: [10]
+        reserved:
+          type: integer
+          minimum: 0
+          description: Reserved quantity after this event.
+          examples: [2]
+        available:
+          type: integer
+          minimum: 0
+          description: Available quantity after this event.
+          examples: [8]
+
+    StockReservedEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required: [reservationId, orderId, lines]
+          properties:
+            reservationId:
+              type: string
+              examples: [RSV-1001]
+            orderId:
+              type: string
+              examples: [ORD-8841]
+            lines:
+              type: array
+              minItems: 1
+              maxItems: 100
+              items:
+                $ref: '#/components/schemas/ReservationEventLine'
+
+    StockReleasedEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required: [reservationId, orderId, lines]
+          properties:
+            reservationId:
+              type: string
+              examples: [RSV-1001]
+            orderId:
+              type: string
+              examples: [ORD-8841]
+            lines:
+              type: array
+              minItems: 1
+              maxItems: 100
+              items:
+                $ref: '#/components/schemas/ReservationEventLine'
+
+    StockDeductedEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required: [reservationId, orderId, lines]
+          properties:
+            reservationId:
+              type: string
+              examples: [RSV-1001]
+            orderId:
+              type: string
+              examples: [ORD-8841]
+            lines:
+              type: array
+              minItems: 1
+              maxItems: 100
+              items:
+                $ref: '#/components/schemas/ReservationEventLine'
+
+    StockLowEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required:
+            - productId
+            - warehouseId
+            - available
+            - reorderPoint
+            - stockStatus
+          properties:
+            productId:
+              type: string
+              examples: [PROD-101]
+            warehouseId:
+              type: string
+              examples: [WH-01]
+            available:
+              type: integer
+              minimum: 0
+              examples: [3]
+            reorderPoint:
+              type: integer
+              minimum: 0
+              examples: [10]
+            stockStatus:
+              type: string
+              enum: [LOW_STOCK, OUT_OF_STOCK]
