@@ -1,7 +1,3 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# docker-compose.yml – Inventory Management Service
-# ──────────────────────────────────────────────────────────────────────────────
-
 services:
   inventory-service:
     build:
@@ -10,12 +6,20 @@ services:
     image: inventory-service:latest
     container_name: inventory-service
     ports:
-      - "8000:8000"          # host:container
+      - "8001:8001"
+    env_file:
+      - .env
     environment:
-      - PYTHONUNBUFFERED=1   # ensures logs are flushed immediately
+      - PYTHONUNBUFFERED=1
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')",
+        ]
       interval: 30s
       timeout: 5s
       start_period: 10s

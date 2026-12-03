@@ -1,79 +1,70 @@
-"""
-Pydantic models for the Inventory Management API.
-Defines the data shapes used for request/response serialization and OpenAPI schema generation.
-"""
+"""SQLAlchemy ORM models for Neon persistence."""
 
-from pydantic import BaseModel, Field
-from typing import Optional
+from datetime import datetime
+from uuid import uuid4
+
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db import Base
 
 
-class InventoryItem(BaseModel):
-    """Represents a single inventory item."""
+class WarehouseRow(Base):
+    __tablename__ = "warehouses"
 
-    id: str = Field(
-        ...,
-        description="Unique identifier for the inventory item (e.g. ITEM-001)",
-        examples=["ITEM-001"],
+    warehouse_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str] = mapped_column(String(512), nullable=False)
+
+
+class StockPositionRow(Base):
+    __tablename__ = "stock_positions"
+
+    product_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    warehouse_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("warehouses.warehouse_id"), primary_key=True
     )
-    name: str = Field(
-        ...,
-        description="Human-readable name of the item",
-        examples=["MacBook Pro M4"],
+    on_hand: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reserved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reorder_point: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ReservationRow(Base):
+    __tablename__ = "reservations"
+
+    reservation_id: Mapped[str] = mapped_column(
+        String(128), primary_key=True, default=lambda: f"RSV-{uuid4().hex[:12]}"
     )
-    category: str = Field(
-        ...,
-        description="Category the item belongs to",
-        examples=["Electronics"],
-    )
-    description: Optional[str] = Field(
-        None,
-        description="Optional detailed description of the item",
-        examples=["Apple MacBook Pro with M4 chip, 16GB RAM, 512GB SSD"],
-    )
-    price: float = Field(
-        ...,
-        ge=0,
-        description="Unit price in USD",
-        examples=[1999.99],
-    )
-    quantity: int = Field(
-        ...,
-        ge=0,
-        description="Number of units currently in stock",
-        examples=[25],
-    )
-    available: bool = Field(
-        ...,
-        description="Whether the item is currently available for purchase (quantity > 0)",
-        examples=[True],
+    order_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="RESERVED")
+    idempotency_key: Mapped[str | None] = mapped_column(String(256), unique=True, nullable=True)
+    request_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    lines: Mapped[list["ReservationLineRow"]] = relationship(
+        back_populates="reservation", cascade="all, delete-orphan"
     )
 
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "id": "ITEM-001",
-                "name": "MacBook Pro M4",
-                "category": "Electronics",
-                "description": "Apple MacBook Pro with M4 chip, 16GB RAM, 512GB SSD",
-                "price": 1999.99,
-                "quantity": 25,
-                "available": True,
-            }
-        }
-    }
+
+class ReservationLineRow(Base):
+    __tablename__ = "reservation_lines"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    reservation_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("reservations.reservation_id", ondelete="CASCADE"), nullable=False
+    )
+    product_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    warehouse_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    reservation: Mapped["ReservationRow"] = relationship(back_populates="lines")
 
 
-class ErrorResponse(BaseModel):
-    """Standard error response body."""
+class InventoryEventRow(Base):
+    __tablename__ = "inventory_events"
 
-    code: str = Field(..., description="Machine-readable error code", examples=["ITEM_NOT_FOUND"])
-    message: str = Field(..., description="Human-readable error message", examples=["Inventory item not found"])
-
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "code": "ITEM_NOT_FOUND",
-                "message": "Inventory item with id 'ITEM-999' was not found.",
-            }
-        }
-    }
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: uuid4().hex)
+    topic: Mapped[str] = mapped_column(String(256), nullable=False, default="inventory.stock.events")
+    message_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
