@@ -11,6 +11,12 @@ services:
       - .env
     environment:
       - PYTHONUNBUFFERED=1
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-localhost:9092}
+      - KAFKA_STOCK_TOPIC=${KAFKA_STOCK_TOPIC:-inventory.stock.events}
+      - KAFKA_LOW_STOCK_TOPIC=${KAFKA_LOW_STOCK_TOPIC:-inventory.stock.low}
+      - KAFKA_CONSUMER_GROUP_ID=${KAFKA_CONSUMER_GROUP_ID:-inventory-service}
+      - KAFKA_OUTBOX_BATCH_SIZE=${KAFKA_OUTBOX_BATCH_SIZE:-100}
+      - KAFKA_OUTBOX_POLL_INTERVAL_SECONDS=${KAFKA_OUTBOX_POLL_INTERVAL_SECONDS:-1.0}
     restart: unless-stopped
     healthcheck:
       test:

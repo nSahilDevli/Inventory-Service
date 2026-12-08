@@ -1,31 +1,32 @@
-"""Kafka-shaped event outbox writes."""
+"""Transactional outbox writes for inventory Kafka events."""
 
 from datetime import datetime, timezone
-from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from app.kafka.events import InventoryEvent
 from app.models import InventoryEventRow
 
-TOPIC = "inventory.stock.events"
 
+def append_outbox_event(
+    session: Session,
+    *,
+    topic: str,
+    message_key: str,
+    event: InventoryEvent,
+) -> None:
+    payload = event.model_dump(mode="json")
+    occurred_at = event.occurredAt
+    if occurred_at.tzinfo is None:
+        occurred_at = occurred_at.replace(tzinfo=timezone.utc)
 
-def publish_event(session: Session, *, message_key: str, event_type: str, payload: dict) -> None:
-    event_id = payload.get("eventId") or uuid4().hex[:16]
-    payload = {**payload, "eventId": event_id, "eventType": event_type}
     row = InventoryEventRow(
-        event_id=event_id,
-        topic=TOPIC,
+        event_id=str(event.eventId),
+        topic=topic,
         message_key=message_key,
-        event_type=event_type,
+        event_type=str(event.eventType),
         payload=payload,
-        occurred_at=datetime.now(timezone.utc),
+        occurred_at=occurred_at,
+        next_attempt_at=datetime.now(timezone.utc),
     )
     session.add(row)
-
-
-def base_event_fields() -> dict:
-    return {
-        "eventId": uuid4().hex[:16],
-        "occurredAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-    }
