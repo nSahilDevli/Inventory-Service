@@ -5,9 +5,14 @@ import os
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, declarative_base, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 load_dotenv()
+
+
+class Base(DeclarativeBase):
+    """Base class for all ORM models."""
+
 
 _raw_url = os.getenv("NEON_DB_CONNECTION_STRING")
 if not _raw_url:
@@ -21,7 +26,6 @@ if DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-Base = declarative_base()
 
 
 def init_db() -> None:

@@ -55,11 +55,16 @@ tags:
 
 x-kafka-events:
   topic: inventory.stock.events
+  lowStockTopic: inventory.stock.low
   events:
     - name: inventory.stock.created
       key: productId
       payload: StockCreatedEvent
       emittedBy: createStockPositions
+    - name: inventory.stock.updated
+      key: productId
+      payload: StockUpdatedEvent
+      emittedBy: adjustStock, updateReorderPoints
     - name: inventory.stock.adjusted
       key: productId
       payload: StockAdjustedEvent
@@ -1234,7 +1239,7 @@ components:
 
     InventoryEvent:
       type: object
-      required: [eventId, occurredAt, eventType]
+      required: [eventId, occurredAt, eventType, eventVersion]
       properties:
         eventId:
           type: string
@@ -1246,6 +1251,9 @@ components:
         eventType:
           type: string
           examples: [inventory.stock.reserved]
+        eventVersion:
+          type: string
+          examples: ['1.0']
 
     StockCreatedEvent:
       allOf:
@@ -1275,6 +1283,37 @@ components:
               type: integer
               minimum: 0
               examples: [10]
+
+    StockUpdatedEvent:
+      allOf:
+        - $ref: '#/components/schemas/InventoryEvent'
+        - type: object
+          required: [productId, warehouseId, onHand, reserved, available, reorderPoint, stockStatus]
+          properties:
+            productId:
+              type: string
+              examples: [PROD-101]
+            warehouseId:
+              type: string
+              examples: [WH-01]
+            onHand:
+              type: integer
+              minimum: 0
+              examples: [125]
+            reserved:
+              type: integer
+              minimum: 0
+              examples: [2]
+            available:
+              type: integer
+              minimum: 0
+              examples: [123]
+            reorderPoint:
+              type: integer
+              minimum: 0
+              examples: [10]
+            stockStatus:
+              $ref: '#/components/schemas/StockStatus'
 
     StockAdjustedEvent:
       allOf:

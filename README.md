@@ -66,9 +66,32 @@ nSahilDevli-Inventory-Service/
    NEON_DB_CONNECTION_STRING=postgresql://USER:PASSWORD@HOST/neondb?sslmode=require
    ```
 
+3. Configure Kafka connectivity in `.env`:
+
+  ```bash
+  KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+  KAFKA_STOCK_TOPIC=inventory.stock.events
+  KAFKA_LOW_STOCK_TOPIC=inventory.stock.low
+  KAFKA_CONSUMER_GROUP_ID=inventory-service
+  KAFKA_OUTBOX_BATCH_SIZE=100
+  KAFKA_OUTBOX_POLL_INTERVAL_SECONDS=1.0
+  ```
+
 3. On first startup the service runs `create_all` and creates:
 
-   - `warehouses`, `stock_positions`, `reservations`, `reservation_lines`, `inventory_events`
+  - `warehouses`, `stock_positions`, `reservations`, `reservation_lines`, `inventory_events`
+
+### Kafka topics
+
+Create topics (example uses a local Kafka container name `kafka`):
+
+```bash
+docker exec -it kafka kafka-topics --bootstrap-server localhost:9092 --create --if-not-exists --topic inventory.stock.events --partitions 3 --replication-factor 1
+docker exec -it kafka kafka-topics --bootstrap-server localhost:9092 --create --if-not-exists --topic inventory.stock.low --partitions 3 --replication-factor 1
+```
+
+`inventory.stock.events` carries created/updated/adjusted/reserved/released/deducted events.
+`inventory.stock.low` carries low-stock transition events.
 
 The app rewrites `postgresql://` to `postgresql+psycopg://` for the psycopg 3 driver.
 
@@ -98,6 +121,17 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8001 --workers 1
 ```
+
+### Run the outbox publisher
+
+The API writes events to Postgres outbox rows in the same DB transaction as inventory changes.
+Run the publisher loop as a separate process:
+
+```bash
+python -m app.kafka.run_outbox_publisher
+```
+
+This process reads unpublished rows, publishes to Kafka, and marks them as published only after Kafka confirms delivery.
 
 | URL | Purpose |
 |-----|---------|
@@ -220,7 +254,22 @@ Typical steps:
 4. Point load balancer health checks at **`GET /health`** on that port.
 5. Ensure Neon allows connections from the deployment network (Neon IP allowlist or public access with TLS).
 
-No Kafka broker is required for the API to run; events land in **`inventory_events`** until a publisher is added.
+Kafka broker access is required for the outbox publisher process. If Kafka is unavailable, the API still accepts writes and stores events in `inventory_events`; publisher retries with backoff.
+
+---
+
+## Consuming Inventory events from other services
+
+- Subscribe to `inventory.stock.events` for core stock and reservation facts.
+- Subscribe to `inventory.stock.low` for threshold transitions.
+- Use `eventId` for de-duplication in consumers (at-least-once delivery).
+- Do not assume ordering across different keys.
+
+Quick verification command:
+
+```bash
+docker exec -it kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic inventory.stock.events --from-beginning
+```
 
 ---
 

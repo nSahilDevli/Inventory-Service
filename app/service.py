@@ -11,7 +11,18 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 
 from app.errors import DomainError
-from app.events import base_event_fields, publish_event
+from app.events import append_outbox_event
+from app.kafka.config import load_kafka_settings
+from app.kafka.events import (
+    ReservationEventLine,
+    StockAdjustedEvent,
+    StockCreatedEvent,
+    StockDeductedEvent,
+    StockLowEvent,
+    StockReleasedEvent,
+    StockReservedEvent,
+    StockUpdatedEvent,
+)
 from app.models import (
     ReservationLineRow,
     ReservationRow,
@@ -51,6 +62,9 @@ from app.stock import (
     position_to_schema,
     stock_status,
 )
+
+
+KAFKA_SETTINGS = load_kafka_settings()
 
 
 def _warehouse_schema(row: WarehouseRow) -> Warehouse:
@@ -268,20 +282,19 @@ def create_stock_positions(session: Session, body: CreateStockPositionsRequest) 
         session.flush()
         schema = position_to_schema(row)
         created.append(schema)
-        evt = base_event_fields()
-        publish_event(
+        append_outbox_event(
             session,
+            topic=KAFKA_SETTINGS.stock_topic,
             message_key=pos.product_id,
-            event_type="inventory.stock.created",
-            payload={
-                **evt,
-                "productId": pos.product_id,
-                "warehouseId": pos.warehouse_id,
-                "onHand": row.on_hand,
-                "reserved": 0,
-                "available": schema.available,
-                "reorderPoint": row.reorder_point,
-            },
+            event=StockCreatedEvent(
+                productId=pos.product_id,
+                warehouseId=pos.warehouse_id,
+                onHand=row.on_hand,
+                reserved=row.reserved,
+                available=schema.available,
+                reorderPoint=row.reorder_point,
+                stockStatus=schema.stock_status.value,
+            ),
         )
     return created
 
@@ -347,20 +360,32 @@ def update_reorder_points(session: Session, body: UpdateReorderPointsRequest) ->
         after = stock_status(row.on_hand, row.reserved, row.reorder_point)
         schema = position_to_schema(row)
         updated.append(schema)
+        append_outbox_event(
+            session,
+            topic=KAFKA_SETTINGS.stock_topic,
+            message_key=pos.product_id,
+            event=StockUpdatedEvent(
+                productId=pos.product_id,
+                warehouseId=pos.warehouse_id,
+                onHand=row.on_hand,
+                reserved=row.reserved,
+                available=schema.available,
+                reorderPoint=row.reorder_point,
+                stockStatus=after.value,
+            ),
+        )
         if is_low_transition(before, after):
-            evt = base_event_fields()
-            publish_event(
+            append_outbox_event(
                 session,
+                topic=KAFKA_SETTINGS.low_stock_topic,
                 message_key=pos.product_id,
-                event_type="inventory.stock.low",
-                payload={
-                    **evt,
-                    "productId": pos.product_id,
-                    "warehouseId": pos.warehouse_id,
-                    "available": schema.available,
-                    "reorderPoint": row.reorder_point,
-                    "stockStatus": after.value,
-                },
+                event=StockLowEvent(
+                    productId=pos.product_id,
+                    warehouseId=pos.warehouse_id,
+                    available=schema.available,
+                    reorderPoint=row.reorder_point,
+                    stockStatus=after.value,
+                ),
             )
     session.flush()
     return updated
@@ -502,36 +527,47 @@ def adjust_stock(session: Session, body: StockAdjustmentsRequest) -> list[StockP
         after = stock_status(row.on_hand, row.reserved, row.reorder_point)
         schema = position_to_schema(row)
         updated.append(schema)
-        evt = base_event_fields()
-        publish_event(
+        append_outbox_event(
             session,
+            topic=KAFKA_SETTINGS.stock_topic,
             message_key=adj.product_id,
-            event_type="inventory.stock.adjusted",
-            payload={
-                **evt,
-                "productId": adj.product_id,
-                "warehouseId": adj.warehouse_id,
-                "delta": adj.delta,
-                "reason": adj.reason.value,
-                "onHand": row.on_hand,
-                "reserved": row.reserved,
-                "available": schema.available,
-                "stockStatus": after.value,
-            },
+            event=StockAdjustedEvent(
+                productId=adj.product_id,
+                warehouseId=adj.warehouse_id,
+                delta=adj.delta,
+                reason=adj.reason.value,
+                onHand=row.on_hand,
+                reserved=row.reserved,
+                available=schema.available,
+                stockStatus=after.value,
+            ),
+        )
+        append_outbox_event(
+            session,
+            topic=KAFKA_SETTINGS.stock_topic,
+            message_key=adj.product_id,
+            event=StockUpdatedEvent(
+                productId=adj.product_id,
+                warehouseId=adj.warehouse_id,
+                onHand=row.on_hand,
+                reserved=row.reserved,
+                available=schema.available,
+                reorderPoint=row.reorder_point,
+                stockStatus=after.value,
+            ),
         )
         if is_low_transition(before, after):
-            publish_event(
+            append_outbox_event(
                 session,
+                topic=KAFKA_SETTINGS.low_stock_topic,
                 message_key=adj.product_id,
-                event_type="inventory.stock.low",
-                payload={
-                    **evt,
-                    "productId": adj.product_id,
-                    "warehouseId": adj.warehouse_id,
-                    "available": schema.available,
-                    "reorderPoint": row.reorder_point,
-                    "stockStatus": after.value,
-                },
+                event=StockLowEvent(
+                    productId=adj.product_id,
+                    warehouseId=adj.warehouse_id,
+                    available=schema.available,
+                    reorderPoint=row.reorder_point,
+                    stockStatus=after.value,
+                ),
             )
     session.flush()
     return updated
@@ -600,7 +636,7 @@ def create_reservation(
     )
     session.add(reservation)
     session.flush()
-    event_lines: list[dict] = []
+    event_lines: list[ReservationEventLine] = []
     for line in lines:
         session.add(
             ReservationLineRow(
@@ -614,19 +650,17 @@ def create_reservation(
         assert row is not None
         row.reserved += line.quantity
         session.flush()
-        event_lines.append(_line_snapshot(row, line.quantity))
+        event_lines.append(ReservationEventLine(**_line_snapshot(row, line.quantity)))
 
-    evt = base_event_fields()
-    publish_event(
+    append_outbox_event(
         session,
+        topic=KAFKA_SETTINGS.stock_topic,
         message_key=body.order_id,
-        event_type="inventory.stock.reserved",
-        payload={
-            **evt,
-            "reservationId": reservation.reservation_id,
-            "orderId": body.order_id,
-            "lines": event_lines,
-        },
+        event=StockReservedEvent(
+            reservationId=reservation.reservation_id,
+            orderId=body.order_id,
+            lines=event_lines,
+        ),
     )
     session.refresh(reservation)
     return _reservation_schema(reservation), False
@@ -650,25 +684,23 @@ def _release_one(session: Session, reservation_id: str) -> Reservation:
             detail=f"Reservation is {row.status}, not RESERVED",
             errors=[LineError(reservationId=reservation_id, detail=f"Status is {row.status}")],
         )
-    event_lines: list[dict] = []
+    event_lines: list[ReservationEventLine] = []
     for line in row.lines:
         pos = _get_position(session, line.product_id, line.warehouse_id)
         assert pos is not None
         pos.reserved -= line.quantity
         session.flush()
-        event_lines.append(_line_snapshot(pos, line.quantity))
+        event_lines.append(ReservationEventLine(**_line_snapshot(pos, line.quantity)))
     row.status = ReservationStatus.RELEASED.value
-    evt = base_event_fields()
-    publish_event(
+    append_outbox_event(
         session,
+        topic=KAFKA_SETTINGS.stock_topic,
         message_key=row.order_id,
-        event_type="inventory.stock.released",
-        payload={
-            **evt,
-            "reservationId": row.reservation_id,
-            "orderId": row.order_id,
-            "lines": event_lines,
-        },
+        event=StockReleasedEvent(
+            reservationId=row.reservation_id,
+            orderId=row.order_id,
+            lines=event_lines,
+        ),
     )
     session.flush()
     return _reservation_schema(row)
@@ -715,7 +747,7 @@ def _commit_one(session: Session, reservation_id: str) -> Reservation:
             detail=f"Reservation is {row.status}, not RESERVED",
             errors=[LineError(reservationId=reservation_id, detail=f"Status is {row.status}")],
         )
-    event_lines: list[dict] = []
+    event_lines: list[ReservationEventLine] = []
     for line in row.lines:
         pos = _get_position(session, line.product_id, line.warehouse_id)
         assert pos is not None
@@ -724,35 +756,31 @@ def _commit_one(session: Session, reservation_id: str) -> Reservation:
         pos.reserved -= line.quantity
         after = stock_status(pos.on_hand, pos.reserved, pos.reorder_point)
         session.flush()
-        event_lines.append(_line_snapshot(pos, line.quantity))
+        event_lines.append(ReservationEventLine(**_line_snapshot(pos, line.quantity)))
         if is_low_transition(before, after):
             schema = position_to_schema(pos)
-            evt = base_event_fields()
-            publish_event(
+            append_outbox_event(
                 session,
+                topic=KAFKA_SETTINGS.low_stock_topic,
                 message_key=line.product_id,
-                event_type="inventory.stock.low",
-                payload={
-                    **evt,
-                    "productId": line.product_id,
-                    "warehouseId": line.warehouse_id,
-                    "available": schema.available,
-                    "reorderPoint": pos.reorder_point,
-                    "stockStatus": after.value,
-                },
+                event=StockLowEvent(
+                    productId=line.product_id,
+                    warehouseId=line.warehouse_id,
+                    available=schema.available,
+                    reorderPoint=pos.reorder_point,
+                    stockStatus=after.value,
+                ),
             )
     row.status = ReservationStatus.COMMITTED.value
-    evt = base_event_fields()
-    publish_event(
+    append_outbox_event(
         session,
+        topic=KAFKA_SETTINGS.stock_topic,
         message_key=row.order_id,
-        event_type="inventory.stock.deducted",
-        payload={
-            **evt,
-            "reservationId": row.reservation_id,
-            "orderId": row.order_id,
-            "lines": event_lines,
-        },
+        event=StockDeductedEvent(
+            reservationId=row.reservation_id,
+            orderId=row.order_id,
+            lines=event_lines,
+        ),
     )
     session.flush()
     return _reservation_schema(row)
