@@ -14,6 +14,10 @@ class KafkaSettings:
     consumer_group_id: str
     outbox_batch_size: int
     outbox_poll_interval_seconds: float
+    producer_max_attempts: int
+    producer_retry_backoff_seconds: float
+    producer_max_attempts: int
+    producer_retry_backoff_seconds: float
 
 
 
@@ -25,4 +29,6 @@ def load_kafka_settings() -> KafkaSettings:
         consumer_group_id=os.getenv("KAFKA_CONSUMER_GROUP_ID", "inventory-service"),
         outbox_batch_size=int(os.getenv("KAFKA_OUTBOX_BATCH_SIZE", "100")),
         outbox_poll_interval_seconds=float(os.getenv("KAFKA_OUTBOX_POLL_INTERVAL_SECONDS", "1.0")),
+        producer_max_attempts=int(os.getenv("KAFKA_PRODUCER_MAX_ATTEMPTS", "3")),
+        producer_retry_backoff_seconds=float(os.getenv("KAFKA_PRODUCER_RETRY_BACKOFF_SECONDS", "0.5")),
     )

@@ -1,6 +1,6 @@
 import json
 import logging
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 from confluent_kafka import Producer
@@ -19,7 +19,13 @@ class KafkaEventProducer:
         self,
         bootstrap_servers: str,
         client_id: str = "inventory-service",
+        max_attempts: int = 3,
+        retry_backoff_seconds: float = 0.5,
+        max_backoff_seconds: float = 5.0,
     ):
+        self.max_attempts = max(1, max_attempts)
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
         self.producer = Producer({
             "bootstrap.servers": bootstrap_servers,
             "client.id": client_id,
@@ -36,7 +42,39 @@ class KafkaEventProducer:
         payload: dict[str, Any],
         timeout: float = 10.0,
     ) -> None:
+        """Publish with in-process retries and exponential backoff.
 
+        A retried send can duplicate a message whose first ack was only
+        delayed, so consumers must de-duplicate on eventId.
+        """
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                self._publish_once(topic=topic, key=key, payload=payload, timeout=timeout)
+                return
+            except KafkaDeliveryError as exc:
+                if attempt >= self.max_attempts:
+                    raise
+                delay = min(
+                    self.max_backoff_seconds,
+                    self.retry_backoff_seconds * 2 ** (attempt - 1),
+                )
+                logger.warning(
+                    "Kafka publish attempt %s/%s failed (%s); retrying in %.2fs",
+                    attempt,
+                    self.max_attempts,
+                    exc,
+                    delay,
+                )
+                sleep(delay)
+
+    def _publish_once(
+        self,
+        *,
+        topic: str,
+        key: str,
+        payload: dict[str, Any],
+        timeout: float,
+    ) -> None:
         delivery_result = {
             "completed": False,
             "error": None,

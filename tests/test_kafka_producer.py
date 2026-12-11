@@ -71,3 +71,33 @@ def test_publish_raises_on_timeout(monkeypatch):
             payload={"eventType": "inventory.stock.created"},
             timeout=0.01,
         )
+
+
+class _ProducerFlaky(_ProducerOK):
+    calls = 0
+
+    def poll(self, _timeout):
+        type(self).calls += 1
+        if type(self).calls < 3:
+            self.callback(Exception("broker unavailable"), _Message())
+        else:
+            self.callback(None, _Message())
+
+
+def test_publish_retries_until_success(monkeypatch):
+    _ProducerFlaky.calls = 0
+    monkeypatch.setattr("app.kafka.producer.Producer", _ProducerFlaky)
+    monkeypatch.setattr("app.kafka.producer.sleep", lambda _s: None)
+    producer = KafkaEventProducer("localhost:9092", max_attempts=3)
+    producer.publish(topic="t", key="k", payload={"a": 1})
+    assert _ProducerFlaky.calls == 3
+
+
+def test_publish_gives_up_after_max_attempts(monkeypatch):
+    delays = []
+    monkeypatch.setattr("app.kafka.producer.Producer", _ProducerFail)
+    monkeypatch.setattr("app.kafka.producer.sleep", delays.append)
+    producer = KafkaEventProducer("localhost:9092", max_attempts=3, retry_backoff_seconds=0.5)
+    with pytest.raises(KafkaDeliveryError):
+        producer.publish(topic="t", key="k", payload={"a": 1})
+    assert delays == [0.5, 1.0]

@@ -17,7 +17,11 @@ logger = logging.getLogger(__name__)
 
 def main() -> None:
     settings = load_kafka_settings()
-    producer = KafkaEventProducer(settings.bootstrap_servers)
+    producer = KafkaEventProducer(
+        settings.bootstrap_servers,
+        max_attempts=settings.producer_max_attempts,
+        retry_backoff_seconds=settings.producer_retry_backoff_seconds,
+    )
     publisher = OutboxPublisher(session_factory=SessionLocal, producer=producer)
 
     logger.info("Starting outbox publisher")

@@ -3,7 +3,6 @@
 
 import asyncio
 import logging
-import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -11,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 
 from app.db import init_db, SessionLocal
 from app.errors import DomainError, domain_error_handler, validation_error_handler
+from app.kafka.config import load_kafka_settings
 from app.kafka.producer import KafkaEventProducer
 from app.kafka.outbox_publisher import OutboxPublisher
 from app.routers import inventory, reservations, warehouses
@@ -37,12 +37,13 @@ async def outbox_worker(publisher: OutboxPublisher):
 async def lifespan(app: FastAPI):
     init_db()
 
-    bootstrap_servers = os.getenv(
-        "KAFKA_BOOTSTRAP_SERVERS",
-        "localhost:9092",
-    )
+    settings = load_kafka_settings()
 
-    producer = KafkaEventProducer(bootstrap_servers)
+    producer = KafkaEventProducer(
+        settings.bootstrap_servers,
+        max_attempts=settings.producer_max_attempts,
+        retry_backoff_seconds=settings.producer_retry_backoff_seconds,
+    )
 
     publisher = OutboxPublisher(
         session_factory=SessionLocal,
